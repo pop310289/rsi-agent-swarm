@@ -2,7 +2,7 @@
 name: rsi-agent-swarm
 description: Plan, run, or resume bounded improvement experiments with competing hypotheses, explicit skill selection, independent review, regression checks, and learning across rounds. Use for RSI, Herdr, multi-agent experiments, iterative optimization, or 多代理實驗、反證與跨輪改進.
 metadata:
-  version: "2.0"
+  version: "2.2.0"
 ---
 
 # RSI agent swarm
@@ -12,6 +12,26 @@ Evaluate product gains and decision quality separately. Explain methods without 
 **Lead** owns scope, resources, decisions and integration. **Workers** report gaps, write only within their assignments and never start another team. Protect baseline, evaluator and shared records.
 
 [Round notes](references/round-notes.md) · [繁體中文速查](references/quickstart-zh-TW.md) · [Herdr and offline checks](references/handoff.md)
+
+## Install and check v2.2.0
+
+The five source files support planning and handoff checks. For the scheduler and Shared Brain, copy the adjacent `rsi-agent-swarm-v2.2.0.sh` as plain text. No service starts during installation. Run from a separate folder you control.
+
+```sh
+sh rsi-agent-swarm-v2.2.0.sh verify
+sh rsi-agent-swarm-v2.2.0.sh install --dir ./skills
+sh rsi-agent-swarm-v2.2.0.sh check --dir ./skills
+cd ./skills/rsi-agent-swarm
+python3 -IB scripts/swarm.py --help
+```
+
+For a host install, use `install codex` or `install claude`. Stop active jobs before using `install --upgrade codex` or `install --upgrade claude` on an unchanged v2.1.0 installation. The backup is kept next to it. Keep edited copies separate. See the installed `references/runtime.md` for an offline walkthrough and recovery steps.
+
+- **Dispatch (L4)**. For new reviewed plans set `"reserve_reviews": true`. Give each person or agent a stable principal. Use two slots for independent makers when permitted. Keep a distinct reviewer for their outputs. Compare verified timing, cost and quality against serial execution before widening concurrency.
+- **Progress**. Run `python3 -IB scripts/swarm.py --state ../private progress RUN` with your private state path and run ID. Compare reservations, launches, acknowledgments, verified usage and verdicts. On hold, reconcile private evidence before any new submission. Never infer zero cost from a missing receipt.
+- **Experiments (L5 and L6)**. Offline only, disabled by default. Use `scripts/experiments.py --example-l5` or `--example-l6` with Python to prepare a snapshot. Compare reviewed memory or equal-cost team options on fresh cases. Do not automatically promote a recommendation. Use `scripts/drc_origin.py` for measured DRC replay evidence, keeping history and repair separate.
+
+Only index authorized roots and exported summaries. Worker commands are trusted local code. Obtain authorization for remote calls, data and cost. A passed experiment does not authorize deployment.
 
 ## 1. Define success
 

@@ -1,5 +1,25 @@
 # 繁體中文速查
 
+## v2.2.0 快速安裝
+
+只需做規劃與交接檢查時，可直接使用原始碼五檔。要啟用 Shared Brain 與調度器，打開 `SKILL.md` 旁的 `rsi-agent-swarm-v2.2.0.sh`，複製完整純文字並以同名檔案儲存。可在獨立資料夾試用。
+
+```sh
+sh rsi-agent-swarm-v2.2.0.sh verify
+sh rsi-agent-swarm-v2.2.0.sh install --dir ./skills
+sh rsi-agent-swarm-v2.2.0.sh check --dir ./skills
+cd ./skills/rsi-agent-swarm
+python3 -IB scripts/swarm.py --help
+```
+
+要裝到 Codex 或 Claude Code，請在腳本所在目錄使用 `install codex` 或 `install claude`。舊版 v2.1.0 若完全未修改，先停止相關工作、備份外部狀態，再執行 `sh rsi-agent-swarm-v2.2.0.sh install --upgrade codex`，Claude Code 則將最後一字換成 `claude`。安裝器會保留舊版備份。若已有自訂內容，請分開安裝。
+
+安裝不會啟動服務、讀取本機對話或呼叫付費模型。安裝後的 `references/runtime.md` 提供離線試跑、Herdr、回復與撤回流程。
+
+- 新計畫需要獨立覆核時，在最外層設定 `"reserve_reviews": true`。明列覆核工作和依賴，為同一執行者的所有席位填入相同的 `principal`。
+- 執行 `python3 -IB scripts/swarm.py --state ../private progress RUN`，將路徑與 RUN 換成實際值。查看各席技能、退件、重試、跳過的失敗方案與保留的覆核點數。遇到 `held` 先查私人紀錄，避免重複派工。
+- L5 記憶選擇與 L6 團隊組合預設關閉。離線比較只給建議，尚未授權派工或更新技能庫。DRC 分析需提供可對照的重播結果，缺證就保留未知。
+
 可直接使用下列提示，依任務調整指標與預算。以下數字都是示例。
 
 ## 設計實驗

@@ -1,34 +1,43 @@
 #!/bin/sh
-# RSI Agent Swarm v2.1.0 | offline installer for macOS and Linux
+# RSI Agent Swarm v2.2.0 | offline installer for macOS and Linux
 # Embedded files are literal, quoted text. No network, sudo or profile edits.
 set -eu
 set +f
 umask 077
 unset CDPATH GLOBIGNORE
 name=rsi-agent-swarm
-count=13
+count=16
 
 usage() {
     cat <<'HELP'
-RSI Agent Swarm v2.1.0   離線單檔安裝器
+RSI Agent Swarm v2.2.0   離線單檔安裝器
 
-  sh rsi-agent-swarm-v2.1.0.sh                       解到目前目錄 ./rsi-agent-swarm/
-  sh rsi-agent-swarm-v2.1.0.sh install codex         安裝至 Codex 的 skills 目錄
-  sh rsi-agent-swarm-v2.1.0.sh install claude        安裝至 Claude Code 的 skills 目錄
-  sh rsi-agent-swarm-v2.1.0.sh install --dir DIR     安裝至 DIR/rsi-agent-swarm/
-  sh rsi-agent-swarm-v2.1.0.sh verify                暫存解包並檢查全部內嵌檔
-  sh rsi-agent-swarm-v2.1.0.sh check                 比對目前目錄下的技能副本
-  sh rsi-agent-swarm-v2.1.0.sh check codex           也可用 claude 或 --dir DIR
+  sh rsi-agent-swarm-v2.2.0.sh                       解到目前目錄 ./rsi-agent-swarm/
+  sh rsi-agent-swarm-v2.2.0.sh install codex         安裝至 Codex 的 skills 目錄
+  sh rsi-agent-swarm-v2.2.0.sh install claude        安裝至 Claude Code 的 skills 目錄
+  sh rsi-agent-swarm-v2.2.0.sh install --dir DIR     安裝至 DIR/rsi-agent-swarm/
+  sh rsi-agent-swarm-v2.2.0.sh install --upgrade codex
+  sh rsi-agent-swarm-v2.2.0.sh install --upgrade claude
+  sh rsi-agent-swarm-v2.2.0.sh install --upgrade --dir DIR
+  sh rsi-agent-swarm-v2.2.0.sh verify                暫存解包並檢查全部內嵌檔
+  sh rsi-agent-swarm-v2.2.0.sh check                 比對目前目錄下的技能副本
+  sh rsi-agent-swarm-v2.2.0.sh check codex           也可用 claude 或 --dir DIR
 
 Defaults: $CODEX_HOME/skills (or ~/.codex/skills), ~/.claude/skills.
 With no arguments or "extract", write ./rsi-agent-swarm/ only.
-Identical copies stay in place. A different copy or link stops installation.
+Identical copies stay in place. By default a different copy or link stops installation.
 Use a directory you control. The installer needs shasum or sha256sum.
 It does not start a daemon, run Python or call a model.
 
+請先停止使用舊目錄的工作。--upgrade 僅接受完整未修改的 v2.1.0。
+備份保存在同層的 .rsi-agent-swarm.v2.1.0.backup，入口改名為 SKILL.md.bak。
+若已有備份、檔案不同或有額外資料就停止。外部狀態目錄不會變更。
+需還原時先將新目錄移出技能目錄，將備份入口改回 SKILL.md，
+再將備份目錄改回 rsi-agent-swarm。切換期間請勿同時寫入安裝位置。
+
 已有舊版時可並排安裝，保留原本的目錄。以下最後一行只顯示執行工具的說明。
-  sh rsi-agent-swarm-v2.1.0.sh install --dir ./v2.1.0
-  cd ./v2.1.0/rsi-agent-swarm
+  sh rsi-agent-swarm-v2.2.0.sh install --dir ./v2.2.0
+  cd ./v2.2.0/rsi-agent-swarm
   python3 -IB scripts/swarm.py --help
 HELP
 }
@@ -36,7 +45,7 @@ HELP
 fail() {
     printf 'RSI Agent Swarm: %s\n' "$*" >&2
     case $mode in
-        install|extract) printf '%s\n' 'For a separate copy, use install --dir ./v2.1.0 in a directory you control.' >&2 ;;
+        install|extract) printf '%s\n' 'For a separate copy, use install --dir ./v2.2.0 in a directory you control.' >&2 ;;
     esac
     exit 1
 }
@@ -52,9 +61,29 @@ wrong_args() {
 }
 
 payload_dir=
+upgrade_lock=
+rollback=
 cleanup() {
+    # Restore the previous directory if interrupted between the two renames.
+    # Never remove or overwrite a target that appeared in the meantime.
+    trap '' HUP INT TERM
+    if [ -n "$rollback" ] && [ -d "$rollback" ] &&
+            [ ! -e "$target" ] && [ ! -L "$target" ]; then
+        if [ -f "$rollback/SKILL.md.bak" ]; then
+            mv -n "$rollback/SKILL.md.bak" "$rollback/SKILL.md" || :
+        fi
+        if [ -f "$rollback/SKILL.md" ]; then
+            mv -n "$rollback" "$target" || :
+        fi
+        if [ -d "$rollback" ]; then
+            printf 'Restore the preserved installation manually from %s\n' "$rollback" >&2
+        fi
+    fi
     if [ -n "$payload_dir" ]; then
         rm -rf "$payload_dir"
+    fi
+    if [ -n "$upgrade_lock" ]; then
+        rmdir "$upgrade_lock"
     fi
 }
 
@@ -88,12 +117,15 @@ tree_ok() {
             fail "Expected a readable directory: $part"
         for item in "$part"/* "$part"/.[!.]* "$part"/..?*; do
             [ -e "$item" ] || [ -L "$item" ] || continue
-            case ${item#"$1"/} in
-                references|scripts|SKILL.md|references/quickstart-zh-TW.md|references/handoff.md|references/round-notes.md|scripts/check_handoff.py|references/runtime.md|scripts/swarm.py|scripts/store.py|scripts/transport.py|scripts/experiment.py|scripts/routing.py|scripts/brain.py|scripts/providers.py) ;;
+            case "${2-current}:${item#"$1"/}" in
+                current:references|current:scripts|old:references|old:scripts) ;;
+                current:SKILL.md|current:references/quickstart-zh-TW.md|current:references/handoff.md|current:references/round-notes.md|current:scripts/check_handoff.py|current:references/runtime.md|current:scripts/swarm.py|current:scripts/store.py|current:scripts/transport.py|current:scripts/experiment.py|current:scripts/routing.py|current:scripts/brain.py|current:scripts/providers.py|current:scripts/experiments.py|current:scripts/progress.py|current:scripts/drc_origin.py) ;;
+                old:SKILL.md|old:references/quickstart-zh-TW.md|old:references/handoff.md|old:references/round-notes.md|old:scripts/check_handoff.py|old:references/runtime.md|old:scripts/swarm.py|old:scripts/store.py|old:scripts/transport.py|old:scripts/experiment.py|old:scripts/routing.py|old:scripts/brain.py|old:scripts/providers.py) ;;
                 *) fail "Extra file or directory: $item" ;;
             esac
         done
     done
+    if [ "${2-current}" = old ]; then
     file_ok "$1/SKILL.md" affa685776f62c34208e88c9b101fb077e069bd2a46ead3dc5a3745731e05477
     file_ok "$1/references/quickstart-zh-TW.md" dc6563afea95003e9082c41a7d695caecd053384bf3fd9c1dc8aea34831fecd7
     file_ok "$1/references/handoff.md" b0565be2d2735d03731407d62690e2b5e241a6648c47001ecc362369af69a2b8
@@ -107,6 +139,24 @@ tree_ok() {
     file_ok "$1/scripts/routing.py" b4aef948eebd5dd6c82b40eefc040d84dae243bf27966c045349003873da33c9
     file_ok "$1/scripts/brain.py" afdcea44f2fb0d199faaa96b34ebe7cb7c26cefdbaef63b3a00e8a24519c3316
     file_ok "$1/scripts/providers.py" 7d64124f7f15f29b749398a43afca6cfffdecaa8c0695a70398f49a70d579b13
+    else
+    file_ok "$1/SKILL.md" c52a0beb5e9c78682613531a9a8ceef3fd26823fa359efbd03686932fe7bf4c7
+    file_ok "$1/references/quickstart-zh-TW.md" 592b149f624fa06a883fc56c12af83a3939c63f4a3a0702edf81b41caf4a36e0
+    file_ok "$1/references/handoff.md" b0565be2d2735d03731407d62690e2b5e241a6648c47001ecc362369af69a2b8
+    file_ok "$1/references/round-notes.md" fe4065e8a20a7d688cf5d0d8549c7c865156e3ee822f03bd29b8f1ebcb67c3e6
+    file_ok "$1/scripts/check_handoff.py" 3872238382c27483598d34267ffd6a552e0f5c391bb3f55389252dd5e420ba65
+    file_ok "$1/references/runtime.md" 967a26dbe4da1cb7e5c10a5e4c47d58e345072c3e7b808162ac0c26c868c51b9
+    file_ok "$1/scripts/swarm.py" 803ab50f04bbd64a09a59716b575b56d8ffbff9563380e47ea41c71c4a2d9c8f
+    file_ok "$1/scripts/store.py" 560ec1f1ac6a55d39df73b206fcb608a0c9c576d48395599d42fe186deecb3b0
+    file_ok "$1/scripts/transport.py" 897617b6eb758e964190b95876a6108e9e221bb0d520661ab1d419b56471c0c1
+    file_ok "$1/scripts/experiment.py" 1f6377faaf80163f6cfb12024298d39b485f749c4e656bbc9cd9f6280ebb5e01
+    file_ok "$1/scripts/routing.py" b4aef948eebd5dd6c82b40eefc040d84dae243bf27966c045349003873da33c9
+    file_ok "$1/scripts/brain.py" afdcea44f2fb0d199faaa96b34ebe7cb7c26cefdbaef63b3a00e8a24519c3316
+    file_ok "$1/scripts/providers.py" d7ca37512eae0f53beb2d6db8c8c31394c918b6d53ebc378c2e65c5bddfe6c2e
+    file_ok "$1/scripts/experiments.py" f1974e05f3c096b30f1f45c300d6863c03901efeded67473f62b10c6f12e954c
+    file_ok "$1/scripts/progress.py" af6b5286f2b4cd8ce927e9492ec5579c2902c3169278fdb7616fac8444ed9ad7
+    file_ok "$1/scripts/drc_origin.py" f7841fbf05e54346dc470cbccb8ff5461d8977b50ff120920a6d671f2c847b69
+    fi
 }
 
 make_payload() {
@@ -117,9 +167,35 @@ make_payload() {
     tree_ok "$tree"
 }
 
+upgrade_copy() {
+    # Validate the complete replacement before changing the live directory.
+    make_payload "$base"
+    tree_ok "$target" old
+    backup="$base/.$name.v2.1.0.backup"
+    [ ! -e "$backup" ] && [ ! -L "$backup" ] || fail "Backup already exists: $backup"
+    rollback=$backup
+    mv -n "$target" "$backup"
+    [ ! -e "$target" ] && [ ! -L "$target" ] || fail "Cannot back up existing installation"
+    tree_ok "$backup" old
+    mv -n "$backup/SKILL.md" "$backup/SKILL.md.bak"
+    [ ! -e "$backup/SKILL.md" ] && [ -f "$backup/SKILL.md.bak" ] ||
+        fail "Cannot deactivate backup entry"
+    mv -n "$tree" "$base/"
+    [ ! -d "$tree" ] || fail "Target changed. Backup: $backup"
+    tree_ok "$target"
+    rollback=
+    printf 'OK  %s/%s verified in %s\nBackup: %s\n' "$count" "$count" "$target" "$backup"
+    next_step
+}
+
 main() {
     mode=${1-extract}
     if [ "$#" -gt 0 ]; then shift; fi
+    upgrade=no
+    if [ "$mode" = install ] && [ "${1-}" = --upgrade ]; then
+        upgrade=yes
+        shift
+    fi
     case $mode in
         -h|--help|help) [ "$#" -eq 0 ] || wrong_args; usage; exit 0 ;;
         extract|verify) [ "$#" -eq 0 ] || wrong_args; base=. ;;
@@ -172,6 +248,19 @@ main() {
         printf 'OK  %s/%s installed files verified in %s\n' "$count" "$count" "$target"
         exit 0
     fi
+    lock="$base/.$name.upgrading"
+    if [ "$upgrade" = yes ]; then
+        [ -d "$target" ] && [ ! -L "$target" ] || fail "No existing installation in $base"
+        command -v rmdir >/dev/null 2>&1 || fail "Upgrade needs rmdir"
+        mkdir "$lock" || fail "Another upgrade is in progress or directory is not writable"
+        upgrade_lock=$lock
+        if [ ! -e "$target/scripts/experiments.py" ]; then
+            upgrade_copy
+            exit 0
+        fi
+    else
+        [ ! -e "$lock" ] && [ ! -L "$lock" ] || fail "Upgrade in progress: $lock"
+    fi
     if [ -e "$target" ] || [ -L "$target" ]; then
         tree_ok "$target"
         printf 'OK  Already installed, no changes in %s\n' "$target"
@@ -189,12 +278,12 @@ main() {
 }
 
 unpack_files() {
-    cat > "$1/SKILL.md" <<'RSI_FILE_0_affa685776f62c34'
+    cat > "$1/SKILL.md" <<'RSI_FILE_0_c52a0beb5e9c7868'
 ---
 name: rsi-agent-swarm
 description: Plan, run, or resume bounded improvement experiments with competing hypotheses, explicit skill selection, independent review, regression checks, and learning across rounds. Use for RSI, Herdr, multi-agent experiments, iterative optimization, or 多代理實驗、反證與跨輪改進.
 metadata:
-  version: "2.1"
+  version: "2.2.0"
 ---
 
 # RSI agent swarm
@@ -205,9 +294,25 @@ Evaluate product gains and decision quality separately. Explain methods without 
 
 [Round notes](references/round-notes.md) · [繁體中文速查](references/quickstart-zh-TW.md) · [Herdr and offline checks](references/handoff.md)
 
-## Optional bounded runtime
+## Install and check v2.2.0
 
-[Setup, policy, examples and stop rules](references/runtime.md). Start with `python3 -IB scripts/swarm.py --help`. Use a private external state directory and a reviewed plan. Index only approved roots and exported summaries. A worker command is trusted local code. Obtain authorization for the data and cost of any remote calls. Installation starts nothing. Inspect `status`, `trace` and active evidence before reuse. A passed experiment does not authorize deployment.
+The five source files support planning and handoff checks. For the scheduler and Shared Brain, copy the adjacent `rsi-agent-swarm-v2.2.0.sh` as plain text. No service starts during installation. Run from a separate folder you control.
+
+```sh
+sh rsi-agent-swarm-v2.2.0.sh verify
+sh rsi-agent-swarm-v2.2.0.sh install --dir ./skills
+sh rsi-agent-swarm-v2.2.0.sh check --dir ./skills
+cd ./skills/rsi-agent-swarm
+python3 -IB scripts/swarm.py --help
+```
+
+For a host install, use `install codex` or `install claude`. Stop active jobs before using `install --upgrade codex` or `install --upgrade claude` on an unchanged v2.1.0 installation. The backup is kept next to it. Keep edited copies separate. See the installed `references/runtime.md` for an offline walkthrough and recovery steps.
+
+- **Dispatch (L4)**. For new reviewed plans set `"reserve_reviews": true`. Give each person or agent a stable principal. Use two slots for independent makers when permitted. Keep a distinct reviewer for their outputs. Compare verified timing, cost and quality against serial execution before widening concurrency.
+- **Progress**. Run `python3 -IB scripts/swarm.py --state ../private progress RUN` with your private state path and run ID. Compare reservations, launches, acknowledgments, verified usage and verdicts. On hold, reconcile private evidence before any new submission. Never infer zero cost from a missing receipt.
+- **Experiments (L5 and L6)**. Offline only, disabled by default. Use `scripts/experiments.py --example-l5` or `--example-l6` with Python to prepare a snapshot. Compare reviewed memory or equal-cost team options on fresh cases. Do not automatically promote a recommendation. Use `scripts/drc_origin.py` for measured DRC replay evidence, keeping history and repair separate.
+
+Only index authorized roots and exported summaries. Worker commands are trusted local code. Obtain authorization for remote calls, data and cost. A passed experiment does not authorize deployment.
 
 ## 1. Define success
 
@@ -270,11 +375,29 @@ Track L1 product behavior, L2 distinguishing tests, L3 choice and forecast quali
 ## Example
 
 Cut dictionary reads by at least 25% per repeated-key batch. Preserve ordered results. Last-value reuse and exact-key caching help adjacent repeats. Test `a b a b` to distinguish them and `A` vs `a` with distinct values. Reject faster wrong answers. Retest the locked version on fresh batches.
-RSI_FILE_0_affa685776f62c34
-    cat > "$1/references/quickstart-zh-TW.md" <<'RSI_FILE_1_dc6563afea95003e'
+RSI_FILE_0_c52a0beb5e9c7868
+    cat > "$1/references/quickstart-zh-TW.md" <<'RSI_FILE_1_592b149f624fa06a'
 # 繁體中文速查
 
-**v2.1 執行工具**　[Shared Brain 與自主調度器](runtime.md) 提供可直接執行的離線範例、Herdr 設定、跨次接續及撤回流程。安裝後先用 `python3 -IB scripts/swarm.py --help` 查看指令。安裝不會啟動服務、讀入本機對話或呼叫付費模型。
+## v2.2.0 快速安裝
+
+只需做規劃與交接檢查時，可直接使用原始碼五檔。要啟用 Shared Brain 與調度器，打開 `SKILL.md` 旁的 `rsi-agent-swarm-v2.2.0.sh`，複製完整純文字並以同名檔案儲存。可在獨立資料夾試用。
+
+```sh
+sh rsi-agent-swarm-v2.2.0.sh verify
+sh rsi-agent-swarm-v2.2.0.sh install --dir ./skills
+sh rsi-agent-swarm-v2.2.0.sh check --dir ./skills
+cd ./skills/rsi-agent-swarm
+python3 -IB scripts/swarm.py --help
+```
+
+要裝到 Codex 或 Claude Code，請在腳本所在目錄使用 `install codex` 或 `install claude`。舊版 v2.1.0 若完全未修改，先停止相關工作、備份外部狀態，再執行 `sh rsi-agent-swarm-v2.2.0.sh install --upgrade codex`，Claude Code 則將最後一字換成 `claude`。安裝器會保留舊版備份。若已有自訂內容，請分開安裝。
+
+安裝不會啟動服務、讀取本機對話或呼叫付費模型。安裝後的 `references/runtime.md` 提供離線試跑、Herdr、回復與撤回流程。
+
+- 新計畫需要獨立覆核時，在最外層設定 `"reserve_reviews": true`。明列覆核工作和依賴，為同一執行者的所有席位填入相同的 `principal`。
+- 執行 `python3 -IB scripts/swarm.py --state ../private progress RUN`，將路徑與 RUN 換成實際值。查看各席技能、退件、重試、跳過的失敗方案與保留的覆核點數。遇到 `held` 先查私人紀錄，避免重複派工。
+- L5 記憶選擇與 L6 團隊組合預設關閉。離線比較只給建議，尚未授權派工或更新技能庫。DRC 分析需提供可對照的重播結果，缺證就保留未知。
 
 可直接使用下列提示，依任務調整指標與預算。以下數字都是示例。
 
@@ -355,7 +478,7 @@ python3 -IB scripts/check_handoff.py --judge-example | python3 -IB scripts/check
 ```
 
 `eligible` 只代表依提供的名單與交接紀錄可進入覆核。工具無法查出漏報的角色或自行認證身分。人員或證據變動後要重新檢查，最終仍須由獨立覆核者重算原始資料。
-RSI_FILE_1_dc6563afea95003e
+RSI_FILE_1_592b149f624fa06a
     cat > "$1/references/handoff.md" <<'RSI_FILE_2_b0565be2d2735d03'
 # Verifying a handoff
 
@@ -973,10 +1096,10 @@ def main():
 if __name__ == "__main__":
     sys.exit(main())
 RSI_FILE_4_3872238382c27483
-    cat > "$1/references/runtime.md" <<'RSI_FILE_5_2a91ce724a839399'
-# Shared Brain 與自主調度器 · 2.1
+    cat > "$1/references/runtime.md" <<'RSI_FILE_5_967a26dbe4da1cb7'
+# Shared Brain 與自主調度器 · 2.2.0
 
-從解開的技能目錄執行。需要 macOS 或 Linux、Python 3.9 以上與內建 SQLite。安裝不會修改既有資料、啟動服務或連網。執行資料寫在使用者指定的私人目錄，與技能分開保存。請選用本機檔案系統。
+從解開的技能目錄執行。需要 macOS 或 Linux、Python 3.9 以上與內建 SQLite。安裝不會啟動服務或連網。執行資料寫在使用者指定的私人目錄，與技能分開保存。請選用本機檔案系統。
 
 ## 離線試跑
 
@@ -1020,6 +1143,7 @@ for name in first second; do
   swarm_example submit "$lab/plan.json" --id "$name"
   swarm_example run "$name" --workers "$lab/workers.json" --skills "$lab/skills"
 done
+swarm_example progress second
 swarm_example trace second
 swarm_example recall words r1
 ```
@@ -1044,13 +1168,14 @@ python3 -IB scripts/swarm.py --state ../private submit ../plan.json --id trial
 python3 -IB scripts/swarm.py --state ../private run trial \
   --backend herdr --workers ../workers.json --skills ../skills \
   --allow-models --slots 2 --seconds 300 --timeout 90 --lease 15 --max-launches 4
+python3 -IB scripts/swarm.py --state ../private progress trial
 python3 -IB scripts/swarm.py --state ../private status trial
 python3 -IB scripts/swarm.py --state ../private trace trial
 ```
 
 - `run` 在一個計畫上工作。`serve` 省略計畫編號，持續接收同一資料夾中的新提交，依序處理計畫，在計畫內並行。可以從另一個終端執行 `submit`。同一份狀態只允許一個調度器。以下服務在前景執行至一小時或 20 次派工，按 Ctrl+C 提前停止。若要用 Claude 席位，另加 `--allow-models`。安裝器不會設定開機自啟。
 - `--seconds` 是本次服務秒數，`--timeout` 限制單次工作秒數，`--lease` 控制回執與心跳期限。`--max-launches` 限制本次派工總數。`budget` 是整個計畫的整數點數，派工前扣帳，跨 session 保留。服務結束的清理可能多花幾秒。點數與 API 費用分開計算。
-- `paused` 可以用相同參數重跑 `run` 接續，`blocked` 需先查 `waiting`，補足外部條件再執行。`held` 表示收據不可靠，先查執行者是否停止及是否有副作用，確認後另立新計畫。`invalid` 表示證據已撤回。只有 `passed` 表示所有指定驗收通過。指令成功退出只表示完成狀態查詢或調度，請讀 JSON 的 `state`。
+- `paused` 可以用相同參數重跑 `run` 接續，`blocked` 需先查 `waiting`，補足外部條件再執行。`held` 表示有待人工核對的工作，先查執行者是否停止及是否有副作用，確認後另立新計畫。`invalid` 表示證據已撤回。只有 `passed` 表示所有指定驗收通過。指令成功退出只表示完成狀態查詢或調度，請讀 JSON 的 `state`。
 - 若行程意外死亡，重啟時只接納已完整寫入且符合原期限的收據。缺少結果時保留已扣點數並停止該計畫，避免再次計費。強制終止無法保證清掉外部服務，請依 `trace` 中的 session 與 PID 確認。
 
 ```sh
@@ -1067,8 +1192,46 @@ python3 -IB scripts/swarm.py --state ../private serve --workers ../workers.json 
 - `--skills` 可重複。每個計畫開始時重新掃描指定根目錄，不跟隨技能連結。重複名稱隔離，沒有符合權限的技能就停止相關工作。`--summaries` 可匯入已授權的 JSONL 摘要目錄，每行僅含 `project, baseline, session, topic, text`。不掃描聊天原檔。預設只在本機檢索，另加 `--share-notes` 才會傳送匹配的同範圍筆記，語詞匹配可能包含非必要資訊，請先去識別。匯入的筆記不能直接充當成敗證據。
 - `brain.sqlite3` 保存索引、計畫、決策、驗收與撤回紀錄，`attempts` 保存個別請求、握手、心跳與結果。請保護整個狀態目錄，切勿發佈。SQLite 防止一般應用內覆寫歷史，無法防止有本機寫入權限的人修改資料。大規模使用前按專案分隔儲存，先停機再備份整個資料夾，依保留政策處理。
 - 失敗排除依專案、基準、目標、任務、方法、技能、已驗輸入及檢查計算。一般工作還包含模型與提供者。更換方案名稱或優先分數不會消除失敗證據。回傳格式錯誤或失去心跳只會暫停，請從 `trace` 診斷。單次反例有可能來自模型的隨機性，決定移植規則前仍應做獨立對照。
-RSI_FILE_5_2a91ce724a839399
-    cat > "$1/scripts/swarm.py" <<'RSI_FILE_6_25fb0c88a0e08c3b'
+
+## 覆核點數與進度
+
+建議新計畫加上 `"reserve_reviews": true`，舊計畫不填沿用原分配。啟用後，Lead 優先處理覆核與其上游工作，保留其他待辦覆核及必要上游的最低點數。共用上游只計一次。可以立即派工時，已知失敗的方法不列入該席的最低點數。未取得輸入或仍在等席位時，先按計畫最低點數保留。上游最終退件後釋放該條路徑。這是逐次計算，無法保證複雜依賴、重試或未來新增限制都能完成。
+
+同一人有多個席位時要共用 `principal`。Lead 會考慮已出手的執行者及後續單一人選，保留符合最佳技能的獨立覆核人選。若只剩同一人，會在派工前暫停相關工作。請在計畫內明列 `review`，系統不會擅自新增。兩個能獨立進行的工作可試用 `--slots 2`，與 `--slots 1` 在等成本下比較，交付正確性、覆核獨立性與資源上限都應通過。
+
+`progress` 以同一資料庫快照產生。每個工作列出執行者、技能、方法、保留點數、被排除方法的失敗證據編號與重試。一般派工數、啟動、握手、交付驗收、Claude 回執及缺件分開統計。回執區間採開始含、結束不含。`timing` 含本機指令，`claude` 只計經調度器核對的模型回執。時間跨度含交接與跨次等待，峰值量測的是本機呼叫重疊。模型用量只列已知資料，請同看 `token_coverage`、`cost_coverage` 與 `missing_receipts`。空值表示缺資料，回執費用僅供核對，實際扣款以帳單為準。報表省略原文、答案和 session，仍含工作代號與時間，請妥善保管。
+
+用量回執有效但答案無法解析時會記錄 `usage` 與 `held`，不產生學習樣本。量測器故障時也保留已核對的回執。未能驗證身分或缺件時不推測用量。遇到 `held`，本次 `serve` 停止取下一案，其他已派工作先收尾。重開同一已暫停待核的計畫不重派。另送新編號會建立新計畫，務必先對帳。舊版已遺失的用量無法靠升級補回。
+
+## 離線研究工具
+
+從安裝後的技能目錄執行。每次要明確選定一個層級和一份輸入。範例全為合成資料，工作狀態與技能庫都不會變更。
+
+```sh
+trial=$(mktemp -d)
+python3 -IB scripts/experiments.py --example-l5 > "$trial/l5.json"
+python3 -IB scripts/experiments.py --enable-l5 "$trial/l5.json"
+python3 -IB scripts/experiments.py --example-l6 > "$trial/l6.json"
+python3 -IB scripts/experiments.py --enable-l6 "$trial/l6.json"
+python3 -IB scripts/drc_origin.py --example > "$trial/drc.json"
+python3 -IB scripts/drc_origin.py "$trial/drc.json"
+```
+
+- L5 要求專案、基準、主題、版本一致，至少兩個獨立來源和不同回執支持同一教訓摘要。先處理撤回與衝突。不得把同一來源的多次重跑當作獨立證據。
+- L6 只比較可選且未預留的例行雙人組合。兩名執行者及覆核者各自獨立。每個候選成本相同，主版本須嚴格改善，其他列出的版本總分不能降低，必要觀測不可缺。請逐版查看 `changes`，總分改善仍可能失去個別非必要目標。
+- `compare` 表示可做對照，`keep` 保留原組合，`hold` 暫緩。結構無效會以結束碼 2 停止。操作者負責驗證證據真偽、來源身分和版本是否完整。結果一律限於研究建議。用新案例做獨立對照前，不寫入正式規則。兩組都滿分只能判平手。
+
+### DRC 歸因
+
+先固定量測方式、候選改動與穩定的違規編號。`markers` 是目前違規，`roots` 是候選改動，`baseline` 是舊版違規。用 `alone` 逐一加回，用 `undo` 從新版逐一撤銷。清單是完整違規集合，空清單表示確認無違規，部分量測用布林對照表，漏填代表未知。`repairs` 可以另給候選修法，省略才沿用撤銷結果。以 `combinations` 補測多個改動的交互作用。
+
+只在完整單項對照支持唯一候選時填入 `history`。可以修掉問題的操作另列於 `repair`，`?` 不加入根因分組。範例中的 single 可歸到 A，joint 需要組合，either 有多個充分原因。並列檢查交互作用、`sideEffects` 和覆蓋程度。工具只分析給定資料，無法執行製程檢查或證明實體根因。
+
+## 升級與回復
+
+從完整未修改的 v2.1.0 升級前，停止使用舊版的所有工作，備份私人狀態。安裝器把舊技能移至同層 `.rsi-agent-swarm.v2.1.0.backup`，入口改為 `SKILL.md.bak`。要回復，先停機並將新技能移出搜尋範圍，將備份入口改回 `SKILL.md`，再把備份資料夾改回 `rsi-agent-swarm`。若要還原私人狀態，另行使用升級前的備份，先對帳所有在途工作。遇到斷電或強制終止，請先檢查新舊目錄完整性和 `.rsi-agent-swarm.upgrading` 鎖，確認無更新程序後才處理。
+RSI_FILE_5_967a26dbe4da1cb7
+    cat > "$1/scripts/swarm.py" <<'RSI_FILE_6_803ab50f04bbd64a'
 #!/usr/bin/env python3
 """Single-owner bounded scheduler with persistent memory and event journal."""
 import argparse
@@ -1089,6 +1252,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(HERE))
 import brain
 import experiment
+import progress
 import providers
 import routing
 import store
@@ -1179,6 +1343,40 @@ class Coordinator:
     def folder(self,state):
         return self.a.state/"attempts"/state["token"]
 
+    def review_limits(self, states):
+        """Greedy lookahead over independent principals, not a global optimizer."""
+        self.reviewers, self.pinned, self.unavailable = {}, {}, set()
+        protected, matches = set(), {}
+        if not self.plan.get("reserve_reviews"):
+            return protected
+        def owners(name):
+            if name not in matches:
+                workers = list(self.roster.values())
+                route = routing.choose(self.catalog,self.jobs[name]["task"],workers,[],self.loads)
+                skill = route["skill"] if route else None
+                self.pinned[name] = skill
+                matches[name] = {w["principal"] for w in workers if skill and
+                                 (w["skills"] is None or skill in w["skills"])}
+            return matches[name]
+        for name, job in self.jobs.items():
+            if job.get("role") != "review" or states[name]["state"] != "pending":
+                continue
+            upstream = ancestors(job,self.jobs)
+            if any(states[k]["state"] == "rejected" for k in upstream):
+                continue
+            protected.update(upstream | {name})
+            used = {p for k in upstream for p in states[k].get("owners",[])}
+            for k in sorted(upstream):
+                if states[k]["state"] == "pending" and len(owners(k)) == 1:
+                    used.update(owners(k))
+            eligible = owners(name) - used
+            if not eligible:
+                self.unavailable.update(upstream | {name})
+            elif len(eligible) == 1:
+                for k in upstream:
+                    self.reviewers.setdefault(k,set()).update(eligible)
+        return protected
+
     def preserve_review(self, i, states, workers, best):
         """Avoid spending the last independent reviewer on an upstream job.
 
@@ -1186,9 +1384,13 @@ class Coordinator:
         availability. A busy maker can finish first. Do not weaken the review
         or switch skills to get around a conflict.
         """
+        if self.plan.get("reserve_reviews") and i in self.unavailable:
+            return []
         if not best:
             return workers
         options = [w for w in workers if w["skills"] is None or best["skill"] in w["skills"]]
+        if self.plan.get("reserve_reviews"):
+            return [w for w in options if w["principal"] not in self.reviewers.get(i,())]
         losses = Counter()
         for review in self.jobs.values():
             if review.get("role") != "review":
@@ -1212,6 +1414,12 @@ class Coordinator:
         active_keys = {s["key"] for s in states.values() if s["state"] == "running"}
         failed = brain.blocked(self.db,self.scope)
         ready, waiting = [], {}
+        # Old contracts keep their allocation. With review protection, count a
+        # shared prerequisite once even when several reviews depend on it.
+        protected = self.review_limits(states)
+        floor = {name:min(o.get("cost",1) for o in self.jobs[name]["options"])
+                 for name in protected if states[name]["state"] == "pending"}
+        candidates, floor_sources = [], {}
         for i, j in self.jobs.items():
             if states[i]["state"] != "pending":
                 continue
@@ -1225,8 +1433,13 @@ class Coordinator:
                 for k in ancestors(j,self.jobs):
                     forbidden.update(states[k]["owners"])
             workers = [w for w in self.roster.values() if w["principal"] not in forbidden]
+            if i in self.pinned:
+                workers = [w for w in workers if w["skills"] is None or self.pinned[i] in w["skills"]]
             best = routing.choose(self.catalog,j["task"],workers,[],self.loads)
             permitted = self.preserve_review(i, states, workers, best)
+            if best and not permitted:
+                waiting[i] = "independent reviewer required"
+                continue
             reserved = sorted({w["id"] for w in workers if w not in permitted
                                and (w["skills"] is None or best["skill"] in w["skills"])})
             available = [w for w in permitted if w["principal"] not in busy]
@@ -1252,8 +1465,18 @@ class Coordinator:
             if context:
                 inputs["$notes"] = digest(context)
             inputs["$goal"] = digest(self.plan["goal"])
+            if i in floor and failed:
+                prices = experiment.rank(self.scope,j,inputs,entry["hash"],failed,self.plan["budget"])
+                cost = min((r["cost"] for r in prices if r["skip"] != "failed"), default=floor[i])
+                if cost > floor[i]:
+                    floor_sources[i] = {failed[r["key"]] for r in prices if r["cost"] < cost}
+                    floor[i] = cost
+            candidates.append((i,j,route,entry,inputs,judge,hits,notes,context,worker,answers,deps))
+        total = sum(floor.values())
+        for i,j,route,entry,inputs,judge,hits,notes,context,worker,answers,deps in candidates:
+            reserve = total - floor.get(i,0)
             ranks = experiment.rank(self.scope,j,inputs,entry["hash"],failed,
-                                    self.plan["budget"] - doc["spent"])
+                                    self.plan["budget"] - doc["spent"] - reserve)
             row = next((r for r in ranks if not r["skip"]), None)
             if not row or row["key"] in active_keys:
                 waiting[i] = ranks if not row else "equivalent attempt in flight"
@@ -1261,6 +1484,9 @@ class Coordinator:
             opt = next(o for o in j["options"] if o["id"] == row["id"])
             excluded = {r["id"]:failed[r["key"]] for r in ranks if r["skip"] == "failed"}
             sources = set(h["id"] for h in notes)
+            for name, refs in floor_sources.items():
+                if name != i:
+                    sources.update(refs)
             sources.update(d["memory"] for d in deps)
             sources.update(excluded[r["id"]] for r in ranks[:ranks.index(row)] if r["id"] in excluded)
             payload = dict(goal=self.plan["goal"],task=j["task"],method=opt["method"],
@@ -1270,8 +1496,8 @@ class Coordinator:
                 continue
             ready.append(dict(job=i, route=route, entry=entry, row=row, ranks=ranks, judge=judge,
                               payload=payload, excluded=excluded, sources=sorted(sources),
-                              retrieved=[h["id"] for h in hits]))
-        ready.sort(key=lambda x:(-x["row"]["score"],x["job"]))
+                              review_reserve=reserve,retrieved=[h["id"] for h in hits]))
+        ready.sort(key=lambda x:(x["job"] not in protected,-x["row"]["score"],x["job"]))
         if ready:
             ready[0]["alternatives"] = [[r["job"],r["row"]["score"]] for r in ready]
         return (ready[0] if ready else None), waiting
@@ -1303,6 +1529,8 @@ class Coordinator:
         with self.mutex:
             self.leases.add(folder/"leader")
         event(self.db,self.run,i,"decision",token=token,session=s["session"],route=route,
+              principal=s["principal"],provider=s["provider"],attempt=s["count"],
+              review_reserve=choice["review_reserve"],dependencies=self.jobs[i].get("after",[]),
               model=worker["model"],ranked=choice["ranks"],chosen=row,excluded=choice["excluded"],
               sources=s["sources"],retrieved=choice["retrieved"],ready=choice["alternatives"],
               contract=digest(self.plan),request=s["request"],deadline=deadline,judge=s["judge"])
@@ -1381,7 +1609,9 @@ class Coordinator:
         data = receipt("result")
         require(ack and pulse and ack["pid"] == data["pid"] == pulse["pid"]
                 and ack["at"] <= pulse["at"] <= data["at"] <= pulse["at"]+s["lease"], "missing heartbeat")
-        require("error" not in data, "worker error: "+str(data.get("error","")))
+        invalid = (s["provider"] == "claude" and data.get("error") == "invalid_answer"
+                   and "answer" not in data)
+        require("error" not in data or invalid, "worker error: "+str(data.get("error","")))
         req = read(folder/"request.json",8388608)
         require(digest(req) == s["request"], "changed request")
         skill = routing.read_skill(req["skill"])
@@ -1390,12 +1620,23 @@ class Coordinator:
                 and output["model"] == s["model"] and output["provider"] == s["provider"]
                 and ack["at"] <= output["start"] <= output["end"] <= data["at"], "provider mismatch")
         if s["provider"] == "claude":
-            require(output["verified"] is True and output["usage"]["outputTokens"] > 0
-                    and output["usage"].get("canonicalModel",s["model"]) == s["model"], "unverified model")
+            providers.verify_usage(output,s["model"])
             self.db.execute("INSERT INTO receipts VALUES(?,?)",(output["session"],s["token"]))
+        else:
+            require(output.get("verified") is False, "invalid command receipt")
+        if invalid:
+            event(self.db,self.run,i,"usage",token=s["token"],receipt=output,recovered=recover)
+            self.hold(doc,i,"invalid_answer")
+            return
         j = self.jobs[i]
         answer = data["answer"]
-        verdict = assess(j,answer,s,self.a)
+        try:
+            verdict = assess(j,answer,s,self.a)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError,
+                subprocess.SubprocessError):
+            event(self.db,self.run,i,"usage",token=s["token"],receipt=output,recovered=recover)
+            self.hold(doc,i,"evaluation_error")
+            return
         ok = verdict["passed"]
         evidence = dict(token=s["token"],check=digest(j["check"]),answer_sha256=digest(answer),passed=ok)
         kind = "success" if ok else "failure"
@@ -1506,6 +1747,8 @@ class Coordinator:
             run = next_run["id"]
             result = self.process(run)
             completed.append([run,result["state"]])
+            if result["state"] == "held":
+                break
         return dict(processed=completed,launched=self.launched)
 
 
@@ -1513,9 +1756,9 @@ def cli():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path, required=True)
     sub = parser.add_subparsers(dest="action", required=True)
-    for name in ("status","trace","submit","index","run","serve","recall","withdraw"):
+    for name in ("status","trace","progress","submit","index","run","serve","recall","withdraw"):
         cmd = sub.add_parser(name)
-        if name in ("status","trace","run"):
+        if name in ("status","trace","progress","run"):
             cmd.add_argument("run")
         if name == "submit":
             cmd.add_argument("plan",type=Path)
@@ -1553,6 +1796,8 @@ def cli():
             return inspect_run(db,args.id)
         if op == "status":
             return inspect_run(db,args.run)
+        if op == "progress":
+            return progress.report(db,args.run)
         if op == "trace":
             store.load(db,args.run)
             return [dict(dict(r),data=decode(r["data"])) for r in db.execute(
@@ -1581,8 +1826,8 @@ if __name__ == "__main__":
             sqlite3.Error, subprocess.SubprocessError, OverflowError) as error:
         sys.exit("swarm: "+str(error))
 
-RSI_FILE_6_25fb0c88a0e08c3b
-    cat > "$1/scripts/store.py" <<'RSI_FILE_7_5960472e481db389'
+RSI_FILE_6_803ab50f04bbd64a
+    cat > "$1/scripts/store.py" <<'RSI_FILE_7_560ec1f1ac6a55d3'
 """Private state, frozen plans, append-only event journal and session imports."""
 import contextlib
 import fcntl
@@ -1658,7 +1903,8 @@ def positive(n):
 
 
 def validate(plan):
-    require(type(plan) is dict and set(plan) == {"project","baseline","goal","jobs","budget"},
+    require(type(plan) is dict and set(plan) - {"reserve_reviews"} == {"project","baseline","goal","jobs","budget"}
+            and type(plan.get("reserve_reviews", False)) is bool,
             "plan requires project, baseline, goal, jobs, budget")
     label(plan["goal"])
     scope(plan["project"], plan["baseline"])
@@ -1798,7 +2044,7 @@ def withdraw(db, sc, ref, reason):
                     event(db,row["id"],i,"withdrawn",ref=ref,affected=state["memory"])
             save(db,row["id"],doc)
     return ids
-RSI_FILE_7_5960472e481db389
+RSI_FILE_7_560ec1f1ac6a55d3
     cat > "$1/scripts/transport.py" <<'RSI_FILE_8_897617b6eb758e96'
 """Run trusted worker argv locally or in a fresh, private Herdr server."""
 import json
@@ -2870,9 +3116,10 @@ def blocked(db, scope):
             if row["failed"] is not None
             and (row["passed"] is None or row["passed"] < row["last_failure"])}
 RSI_FILE_11_afdcea44f2fb0d19
-    cat > "$1/scripts/providers.py" <<'RSI_FILE_12_7d64124f7f15f29b'
+    cat > "$1/scripts/providers.py" <<'RSI_FILE_12_d7ca37512eae0f53'
 """One private worker process per attempt. No implicit shell or model fallback."""
 import hashlib
+import math
 import os
 from pathlib import Path
 import re
@@ -2919,22 +3166,69 @@ def roster(file, allow_models):
     return result
 
 
+_COUNTERS = {"inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens",
+             "cacheCreationEphemeral5mInputTokens", "cacheCreationEphemeral1hInputTokens",
+             "thinkingTokens", "webSearchRequests", "contextWindow", "maxOutputTokens"}
+_USAGE_FIELDS = _COUNTERS | {"canonicalModel", "costUSD", "costBasis", "provider"}
+
+
+def verify_usage(receipt, expected_model):
+    """Verify the CLI envelope independently of the model's proposed answer."""
+    require(type(receipt) is dict and receipt.get("provider") == "claude"
+            and receipt.get("model") == expected_model and receipt.get("verified") is True
+            and type(receipt.get("response_sha256")) is str
+            and re.fullmatch(r"[a-f0-9]{64}", receipt["response_sha256"]),
+            "unverified provider")
+    ident(receipt.get("session"))
+    usage = receipt.get("usage")
+    require(type(usage) is dict and usage.get("canonicalModel", expected_model) == expected_model,
+            "missing model evidence")
+    for name in _COUNTERS.intersection(usage):
+        require(type(usage[name]) is int and usage[name] >= 0, "invalid usage count")
+    require(usage.get("outputTokens", 0) > 0, "missing output tokens")
+    for label in ("costBasis", "provider"):
+        if label in usage:
+            ident(usage[label])
+    for value in (usage.get("costUSD"), receipt.get("total_cost_usd")):
+        if value is not None:
+            require((type(value) is int or (type(value) is float and math.isfinite(value))) and value >= 0,
+                    "invalid usage cost")
+
+
+class InvalidAnswer(ValueError):
+    def __init__(self, receipt):
+        super().__init__("invalid answer")
+        self.receipt = receipt
+
+
 def unpack(w, raw):
     doc = decode(raw)
     receipt = dict(provider=w["provider"], model=w["model"], verified=False,
                    response_sha256=hashlib.sha256(raw).hexdigest())
     if w["provider"] == "claude":
         model = w["model"]
-        usage = doc["modelUsage"][model]
-        require(doc["is_error"] is False and usage.get("canonicalModel", model) == model
-                and usage["outputTokens"] > 0 and doc["session_id"], "missing model evidence")
-        receipt.update(verified=True, session=ident(doc["session_id"]), usage=usage,
+        require(type(doc) is dict and doc.get("is_error") is False
+                and type(doc.get("modelUsage")) is dict and set(doc["modelUsage"]) == {model}
+                and type(doc["modelUsage"][model]) is dict, "missing model evidence")
+        usage = {k:v for k,v in doc["modelUsage"][model].items() if k in _USAGE_FIELDS}
+        receipt.update(verified=True, session=doc.get("session_id"), usage=usage,
                        total_cost_usd=doc.get("total_cost_usd"))
-        result = doc["result"].strip()
-        match = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", result, flags=re.S | re.I)
-        doc = decode(match[1] if match else result)
-    require(type(doc) is dict and set(doc) == {"answer"} and len(encode(doc)) <= 262144,
-            "return exactly one JSON answer")
+        verify_usage(receipt,model)
+    try:
+        if receipt["verified"]:
+            require(type(doc.get("result")) is str, "missing result")
+            result = doc["result"].strip()
+            if result.startswith("```") and result.endswith("```"):
+                result = result[3:-3].strip()
+                if result[:4].lower() == "json":
+                    result = result[4:].strip()
+            doc = decode(result)
+        require(type(doc) is dict and set(doc) == {"answer"} and len(encode(doc)) <= 262144,
+                "return exactly one JSON answer")
+    except (ValueError, RecursionError, OverflowError):
+        if receipt["verified"]:
+            raise InvalidAnswer(receipt) from None
+        raise
     return doc["answer"], receipt
 
 
@@ -2988,10 +3282,33 @@ def invoke(folder, job, identity, payload):
                 except ProcessLookupError:
                     pass
                 proc.wait()
-    answer, receipt = unpack(w,raw)
+    try:
+        answer, receipt = unpack(w,raw)
+        result = dict(answer=answer)
+    except InvalidAnswer as exc:
+        # The provider has already returned usage. A failed delivery must not
+        # erase this fact or introduce an answer into the evidence store.
+        receipt = exc.receipt
+        result = dict(error="invalid_answer")
     receipt.update(start=start, end=end, request_sha256=hashlib.sha256(
         encode(payload)).hexdigest())
-    return dict(answer=answer, receipt=receipt)
+    return dict(**result, receipt=receipt)
+
+
+def claim(folder, identity):
+    """Fence a replay before ACK, heartbeat, result, or provider side effects."""
+    with (folder/"claimed").open("xb") as f:
+        require(not any(os.path.lexists(folder/name) for name in ("ack.json","pulse.json","result.json")),
+                "existing attempt evidence")
+        f.write(encode(dict(token=identity["token"], request=identity["request"],
+                            pid=identity["pid"], at=time.time())))
+        f.flush()
+        os.fsync(f.fileno())
+    fd = os.open(folder, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def worker(folder):
@@ -3006,7 +3323,7 @@ def worker(folder):
     identity = dict(token=job["token"], seat=seat, skill_sha256=hashlib.sha256(skill.encode()).hexdigest(),
                     request=digest(job), pid=os.getpid())
     # Never start the same attempt twice, even if the pane command is replayed.
-    (folder/"claimed").touch(exist_ok=False)
+    claim(folder, identity)
     atomic(folder/"ack.json", dict(**identity, at=time.time()))
     def interrupted(*_):
         raise InterruptedError("stopped")
@@ -3021,7 +3338,600 @@ def worker(folder):
 
 if __name__ == "__main__":
     worker(Path(sys.argv[1]).resolve())
-RSI_FILE_12_7d64124f7f15f29b
+RSI_FILE_12_d7ca37512eae0f53
+    cat > "$1/scripts/experiments.py" <<'RSI_FILE_13_f1974e05f3c096b3'
+#!/usr/bin/env python3
+"""Compare a frozen L5 or L6 proposal offline. No scheduler, state store or provider.
+
+Input is an operator-verified snapshot. Source IDs must represent independent
+root origins and seat IDs must name canonical principals. Attestations here
+are input claims. This tool cannot independently verify an external receipt,
+resolve aliases or discover an omitted version. Never use it to grant access.
+"""
+import argparse
+import hashlib
+from itertools import combinations
+import json
+from pathlib import Path
+import re
+import sys
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from store import digest, ident, label, positive, read, require
+
+COMMON = {"project", "baseline", "topic", "version", "versions_complete", "evidence_complete"}
+MEMORY = {"source", "project", "baseline", "topic", "version", "withdrawn",
+          "verified", "receipt_sha256", "lesson_sha256"}
+TEAM = {"purpose", "optional", "reserved", "makers", "reviewer", "base",
+        "costs", "targets", "required", "versions"}
+
+
+def example(level):
+    context = dict(project="sample", baseline="build-1", topic="count",
+                   version="v1", versions_complete=True, evidence_complete=True)
+    if level == "L5":
+        def fingerprint(text):
+            return hashlib.sha256(text.encode("utf-8")).hexdigest()
+        entries = [dict(project="sample", baseline="build-1", topic="count", version="v1",
+                        source=source, verified=True, withdrawn=False,
+                        receipt_sha256=fingerprint(source), lesson_sha256=fingerprint("count unique IDs"))
+                   for source in ("fixture-a", "fixture-b")]
+        return dict(context, entries=entries)
+    return dict(context, purpose="routine", optional=True, reserved=False,
+                makers=["worker-a", "worker-b"], reviewer="judge",
+                base=["probe-a", "probe-b"], costs={"probe-a": 1, "probe-b": 1, "probe-c": 1},
+                targets={"count": ["raw", "distinct"], "audit": ["proof"]}, required=["raw"],
+                versions={"v1": {"probe-a": ["raw"], "probe-b": ["distinct"],
+                                 "probe-c": ["raw", "proof"]}})
+
+
+def fields(obj, expected):
+    require(type(obj) is dict and set(obj) == expected, "missing or unexpected fields")
+
+
+def flags(obj, *names):
+    require(all(type(obj[k]) is bool for k in names), "expected explicit boolean flags")
+
+
+def scope(obj):
+    return tuple(label(obj[k]) for k in ("project", "baseline", "topic"))
+
+
+def hold(reason):
+    return {"decision": "hold", "reason": reason}
+
+
+def memory(doc):
+    """Compare no injected lesson against two independent attestations."""
+    entries = doc["entries"]
+    require(type(entries) is list and len(entries) <= 2048, "invalid memory list")
+    withdrawn, receipts, live = set(), {}, []
+    for row in entries:
+        if type(row) is dict and set(row) == {"source", "withdrawn"}:
+            require(row["withdrawn"] is True, "only withdrawals may omit evidence")
+            withdrawn.add(ident(row["source"]).casefold())
+            continue
+        fields(row, MEMORY)
+        flags(row, "verified", "withdrawn")
+        origin = ident(row["source"]).casefold()
+        ident(row["version"])
+        for key in ("receipt_sha256", "lesson_sha256"):
+            require(type(row[key]) is str and re.fullmatch("[0-9a-f]{64}", row[key]),
+                    "expected a lower-case SHA-256 digest")
+        evidence = row["receipt_sha256"]
+        claim = (origin, scope(row), row["version"], row["lesson_sha256"])
+        if receipts.setdefault(evidence, claim) != claim:
+            return hold("receipt bound to conflicting claims")
+        if row["withdrawn"]:
+            withdrawn.add(origin)
+        elif scope(row) == scope(doc):
+            live.append((origin, row))
+
+    # Process all withdrawals and conflicts before truncating the candidate.
+    selected, lessons = {}, set()
+    for origin, row in live:
+        if origin in withdrawn:
+            continue
+        if row["version"] != doc["version"] or not row["verified"]:
+            return hold("unverified or conflicting in-scope version")
+        lessons.add(row["lesson_sha256"])
+        evidence = row["receipt_sha256"], row["source"]
+        selected[origin] = min(evidence, selected.get(origin, evidence))
+    if len(selected) < 2:
+        return hold("need two independent active sources")
+    if len(lessons) != 1:
+        return hold("conflicting lesson digests")
+    return dict(decision="compare", control=[], lesson_sha256=next(iter(lessons)),
+                candidate=[dict(source=selected[s][1], receipt_sha256=selected[s][0])
+                           for s in sorted(selected)[:2]])
+
+
+def mapping(obj, limit):
+    require(type(obj) is dict and 1 <= len(obj) <= limit, "invalid catalog size")
+    require(len({ident(k).casefold() for k in obj}) == len(obj), "ambiguous identifier")
+    return obj
+
+
+def ids(seq, low, high):
+    require(type(seq) is list and low <= len(seq) <= high, "invalid list size")
+    result = frozenset(ident(k) for k in seq)
+    require(len(result) == len(seq), "duplicate identifiers")
+    return result
+
+
+def team(doc):
+    """Keep the submitted pair unless a replacement dominates on all declared versions."""
+    flags(doc, "optional", "reserved")
+    require(doc["purpose"] in ("routine", "explore", "fixed", "review"), "unknown trial purpose")
+    makers = ids(doc["makers"], 2, 2)
+    principals = {name.casefold() for name in makers} | {ident(doc["reviewer"]).casefold()}
+    if len(principals) != 3:
+        return hold("need two distinct makers and a separate reviewer")
+    costs = mapping(doc["costs"], 32)
+    require(len(costs) >= 2 and all(positive(x) for x in costs.values()), "invalid probe costs")
+    base = tuple(sorted(ids(doc["base"], 2, 2)))
+    require(set(base) <= costs.keys(), "unknown base probe")
+    targets = {k: ids(v, 1, 256) for k, v in mapping(doc["targets"], 64).items()}
+    cells = frozenset().union(*targets.values())
+    require(len(cells) <= 256, "too many observation cells")
+    require(len({c.casefold() for c in cells}) == len(cells), "ambiguous cell ID")
+    required = ids(doc["required"], 0, 256)
+    require(required <= cells, "unknown required cell")
+    versions = mapping(doc["versions"], 8)
+    primary = doc["version"]
+    require(primary in versions, "missing primary version")
+    tables = {}
+    for version, probes in versions.items():
+        fields(probes, set(costs))
+        tables[version] = {p: ids(v, 0, 256) for p, v in probes.items()}
+        require(all(observations <= cells for observations in tables[version].values()),
+                "unknown observation cell")
+    if doc["purpose"] != "routine" or not doc["optional"] or doc["reserved"]:
+        return hold("protected trial, review or reservation")
+    if len(set(costs.values())) != 1:
+        return hold("unequal probe costs")
+
+    def coverage(pair, offers):
+        observed = offers[pair[0]] | offers[pair[1]]
+        solved = {name for name, needs in targets.items() if needs <= observed}
+        return observed, solved
+
+    def score(pair):
+        counts = {}
+        for version, offers in tables.items():
+            observed, solved = coverage(pair, offers)
+            if not required <= observed:
+                return None
+            counts[version] = len(solved)
+        return counts
+
+    before = score(base)
+    if before is None:
+        return hold("base lacks mandatory evidence in a declared version")
+    best, after = base, before
+    for pair in combinations(sorted(costs), 2):
+        counts = score(pair)
+        if (counts and counts[primary] > after[primary]
+                and all(counts[v] >= before[v] for v in versions)):
+            best, after = pair, counts
+    # The coverage count can improve while previously available evidence vanishes.
+    changes = {}
+    for version, offers in tables.items():
+        old, prior = coverage(base, offers)
+        new, current = coverage(best, offers)
+        changes[version] = dict(lost_cells=sorted(old - new), gained_cells=sorted(new - old),
+                                lost_targets=sorted(prior - current), gained_targets=sorted(current - prior))
+    return dict(decision="keep" if best == base else "compare", control=list(base), candidate=list(best),
+                before=before, after=after, required=sorted(required),
+                changes=changes, review_required=True, reviewer=doc["reviewer"])
+
+
+def evaluate(level, doc):
+    require(level in ("L5", "L6"), "unknown experiment")
+    fields(doc, COMMON | ({"entries"} if level == "L5" else TEAM))
+    scope(doc)
+    ident(doc["version"])
+    flags(doc, "versions_complete", "evidence_complete")
+    if not doc["versions_complete"] or not doc["evidence_complete"]:
+        result = hold("incomplete version or evidence scope")
+    else:
+        result = memory(doc) if level == "L5" else team(doc)
+    return dict(result, level=level, advisory_only=True, snapshot_sha256=digest(doc))
+
+
+def cli():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    for level in ("l5", "l6"):
+        mode.add_argument("--example-" + level, action="store_true", help="print synthetic input")
+        mode.add_argument("--enable-" + level, type=Path, metavar="INPUT.json",
+                          help="compare one operator-verified snapshot offline")
+    args = parser.parse_args()
+    if args.example_l5 or args.example_l6:
+        return example("L5" if args.example_l5 else "L6")
+    try:
+        return evaluate("L5" if args.enable_l5 else "L6", read(args.enable_l5 or args.enable_l6, 1048576))
+    except (OSError, TypeError, ValueError, RecursionError, OverflowError):
+        parser.error("invalid snapshot, use the matching --example-l5 or --example-l6 schema")
+
+
+if __name__ == "__main__":
+    print(json.dumps(cli(), sort_keys=True, indent=2))
+RSI_FILE_13_f1974e05f3c096b3
+    cat > "$1/scripts/progress.py" <<'RSI_FILE_14_af6b5286f2b4cd8c'
+"""Summarize the scheduler journal in one snapshot, without exposing answers."""
+from collections import Counter
+import math
+
+import providers
+import store
+
+
+COUNTERS = ("inputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "outputTokens")
+
+
+def _timing(intervals):
+    # Half-open intervals. Polls, reservations and time spent between sessions
+    # cannot provide evidence that two providers actually ran at once.
+    active = peak = 0
+    points = sorted((t,d) for a,b in intervals if b > a for t,d in ((a,1),(b,-1)))
+    overlap = 0.0
+    last = None
+    for t,d in points:
+        if active > 1:
+            overlap += t-last
+        active += d
+        peak = max(peak,active)
+        last = t
+    return dict(peak=peak, overlap_seconds=round(overlap,6) if points else None,
+                span_seconds=round(points[-1][0]-points[0][0],6) if points else None)
+
+
+def report(db, run):
+    db.execute("BEGIN")
+    try:
+        return _snapshot(db, run)
+    finally:
+        db.rollback()
+
+
+def _snapshot(db, run):
+    _, plan, doc = store.load(db, run)
+    jobs, attempts = {}, {}
+    totals, known = Counter(), Counter()
+    prices, windows, seen = [], [], set()
+    for j in plan["jobs"]:
+        name = j["id"]
+        state = doc["jobs"][name]
+        wait = doc.get("waiting", {}).get(name)
+        if type(wait) is list:
+            wait = [{"option": r["id"], "reason": r["skip"]} for r in wait]
+        jobs[name] = dict(role=j.get("role","work"), after=j.get("after",[]),
+                          state=state["state"], waiting=wait, attempts=[])
+    for row in db.execute("SELECT seq,job,type,data,at FROM events WHERE run=? ORDER BY seq", (run,)):
+        name, kind = row["job"], row["type"]
+        if not name or kind not in ("decision","launch","ack","held","usage","evaluated"):
+            continue
+        data = store.decode(row["data"])
+        token = data["token"]
+        if kind == "decision":
+            route = data["route"]
+            item = dict(job=name, seq=row["seq"], worker=route["worker"], skill=route["skill"],
+                        principal=data.get("principal"), model=data["model"], provider=data.get("provider"),
+                        option=data["chosen"]["id"], credits=data["chosen"]["cost"],
+                        review_reserve=data.get("review_reserve"), reserved=route.get("reserved_for_review",[]),
+                        excluded=data.get("excluded",{}), sources=data.get("sources",[]),
+                        reserved_at=row["at"], launched=False, acknowledged=False,
+                        receipt="unknown", result="pending")
+            store.require(token not in attempts, "duplicate journal decision")
+            attempts[token] = item
+            jobs[name]["attempts"].append(item)
+            continue
+        item = attempts[token]
+        store.require(item["job"] == name, "journal job mismatch")
+        if kind == "launch":
+            item["launched"] = True
+        elif kind == "ack":
+            item["acknowledged"] = True
+        elif kind == "held":
+            reason = data["reason"]
+            item["reason"] = reason if reason in (
+                "invalid_answer","evaluation_error","lost heartbeat","launch uncertain","deadline",
+                "transport unavailable","cancelled","withdrawn source","interrupted without a durable result",
+                "identity mismatch","late receipt","missing heartbeat","provider mismatch"
+            ) else "inspect private trace"
+            item["result"] = "held"
+        else:
+            receipt = data["receipt"]
+            provider = receipt["provider"]
+            store.require(item["provider"] in (None,provider) and receipt["model"] == item["model"]
+                          and item["receipt"] == "unknown", "inconsistent receipt")
+            start, end = receipt["start"], receipt["end"]
+            item.update(provider=provider, recovered=data.get("recovered",False),
+                        start=start,end=end,duration_seconds=round(end-start,6))
+            if kind == "evaluated":
+                item["result"] = "passed" if data["passed"] else "rejected"
+                item["memory"] = data["memory"]
+            if provider == "command" and receipt.get("verified") is False:
+                item["receipt"] = "command"
+                continue
+            providers.verify_usage(receipt,item["model"])
+            session = receipt["session"]
+            store.require(session not in seen and db.execute(
+                "SELECT 1 FROM receipts WHERE session=? AND token=?", (session,token)).fetchone(),
+                "unbound model receipt")
+            seen.add(session)
+            item["receipt"] = "claude"
+            windows.append((start,end))
+            for field in COUNTERS:
+                if field in receipt["usage"]:
+                    totals[field] += receipt["usage"][field]
+                    known[field] += 1
+            if receipt.get("total_cost_usd") is not None:
+                prices.append(receipt["total_cost_usd"])
+    rows = list(attempts.values())
+    counts = Counter(a["result"] for a in rows)
+    review = [j for j in jobs.values() if j["role"] == "review"]
+    return dict(run=run, state=doc["state"], contract=store.digest(plan), jobs=jobs,
+                credits=dict(budget=plan["budget"], spent=doc["spent"]),
+                reviews=dict(total=len(review),passed=sum(j["state"] == "passed" for j in review)),
+                attempts=dict(reserved=len(rows), launched=sum(a["launched"] for a in rows),
+                              acknowledged=sum(a["acknowledged"] for a in rows),
+                              evaluated=counts["passed"]+counts["rejected"], held=counts["held"],
+                              rejected=counts["rejected"], retries=sum(max(0,len(j["attempts"])-1) for j in jobs.values()),
+                              command_receipts=sum(a["receipt"]=="command" for a in rows),
+                              missing_receipts=sum(a["receipt"]=="unknown" for a in rows)),
+                timing=_timing((a["start"],a["end"]) for a in rows if "start" in a),
+                claude=dict(verified=len(seen),**_timing(windows),
+                            tokens={k:totals.get(k) for k in COUNTERS},
+                            token_coverage={k:known[k] for k in COUNTERS},
+                            reported_usd=math.fsum(prices) if prices else None, cost_coverage=len(prices)))
+RSI_FILE_14_af6b5286f2b4cd8c
+    cat > "$1/scripts/drc_origin.py" <<'RSI_FILE_15_f7841fbf05e54346'
+"""Offline attribution from measured marker-presence replays, with no model or IO.
+
+A caller freezes stable marker identities, the complete current failure set and
+the candidate edit list. No rule labels, coordinates or inferred edit order are
+used. A list describes a complete replay's failures. A bool map is a partial
+replay (True = violation, False = clear, omitted = unknown). None means missing.
+A unique intervention is local to the supplied candidates. Historical evidence
+requires a clean baseline, isolated introductions and individual reversions.
+"""
+from collections import Counter, defaultdict
+
+
+MAX_ROOTS = 256
+MAX_CONTEXTS = 4096
+MAX_MARKERS = 4096
+MAX_CELLS = 1_000_000
+MAX_COMPARISONS = 100_000
+
+
+def _require(ok, why):
+    if not ok:
+        raise ValueError(why)
+
+
+def _name(x):
+    return (type(x) is str and 0 < len(x) <= 256 and x != '?' and x.isprintable()
+            and not any(c.isspace() for c in x))
+
+
+def _ids(items, limit):
+    _require(type(items) in (list, tuple, set, frozenset) and len(items) <= limit
+             and all(map(_name, items)) and len(set(items)) == len(items), 'invalid identifier set')
+    return sorted(items)
+
+
+def _observation(value, target):
+    if value is None:
+        return {}
+    if type(value) is dict:
+        _require(len(value) <= MAX_MARKERS and all(_name(m) and type(v) is bool
+                                                    for m, v in value.items()), 'expected boolean samples')
+        return dict(value)
+    failures = set(_ids(value, MAX_MARKERS))
+    return {m: m in failures for m in failures | target}
+
+
+def _groups(mapping):
+    groups = defaultdict(list)
+    for marker, root in mapping.items():
+        if root != '?':
+            groups[root].append(marker)
+    return dict(groups)
+
+
+def _interactions(observations, roots, markers, budget):
+    """Visit observed context pairs only. An inversion witnesses cancellation.
+
+    Compare marker sets together. A complete lattice needs only immediate
+    subset edges for monotonicity. Sparse observations can span missing edges.
+    """
+    full = len(observations) == 1 << len(roots)
+    complete = set(markers) if full else set()
+    conflicts, witness = set(), {}
+    states = {}
+    for context, rows in observations.items():
+        failed, clear = set(), set()
+        for row in rows:
+            for m in markers:
+                if m in row:
+                    (failed if row[m] else clear).add(m)
+        conflicts.update(failed & clear)
+        complete.intersection_update(failed | clear)
+        states[context] = (failed, clear)
+
+    ordered = sorted(states, key=lambda key: (len(key), sorted(key)))
+    # Missing marker observations in an otherwise full lattice also need
+    # direct comparisons across gaps, so use the edge shortcut only when safe.
+    edges_only = len(complete) == len(markers)
+    compared = 0
+    for larger in ordered:
+        clear = states[larger][1]
+        if not clear:
+            continue
+        if edges_only:
+            candidates = (larger - {r} for r in sorted(larger))
+        else:
+            candidates = iter(ordered)
+        for smaller in candidates:
+            if len(smaller) >= len(larger):
+                break
+            if compared >= budget:
+                return conflicts, witness, complete, compared, True
+            compared += 1
+            if smaller < larger:
+                for m in states[smaller][0] & clear:
+                    witness.setdefault(m, dict(failing=sorted(smaller), clear=sorted(larger)))
+    return conflicts, witness, complete, compared, False
+
+
+def analyze(markers, roots, *, baseline=None, alone=None, undo=None, repairs=None,
+            combinations=None, max_comparisons=MAX_COMPARISONS):
+    """Return separate history and repair maps. '?' is always an abstention.
+
+    alone[r] introduces r into the last good layout. undo[r] removes r from
+    the current layout. repairs[r] is an alternative proposed fix from current,
+    defaulting to undo only when omitted. All are keyed by the declared roots.
+    Optional combinations are [{'enabled': ['A','B'], 'markers': ['m1']}].
+    Supply observations only from the same frozen case and measurement protocol.
+    No missing replay is synthesized. This tool does not authenticate receipts.
+
+    A historical match is unique under the dual test if exactly one edit both
+    reproduces and removes the failure. Other sufficient edits and interactions
+    are reported separately. A cancellation witness is a failing subset and
+    a measured clear superset. It does not identify a physical mechanism.
+    """
+    names = _ids(markers, MAX_MARKERS)
+    keys = _ids(roots, MAX_ROOTS)
+    target, universe = set(names), frozenset(keys)
+    extra = [] if combinations is None else combinations
+    _require(names and keys and type(extra) in (list, tuple) and len(extra) <= MAX_CONTEXTS,
+             'missing identifiers or too many combinations')
+    _require(type(max_comparisons) is int and 0 <= max_comparisons <= MAX_COMPARISONS,
+             'invalid comparison budget')
+    _require(len(names) * (2 + 3*len(keys) + len(extra)) <= MAX_CELLS, 'replay matrix too large')
+
+    def series(values):
+        values = {} if values is None else values
+        _require(type(values) is dict and values.keys() <= universe, 'unexpected replay root')
+        return {r: _observation(values.get(r), target) for r in keys}
+
+    gold = _observation(baseline, target)
+    single, reverted = series(alone), series(undo)
+    fixed = reverted if repairs is None else series(repairs)
+    contexts = defaultdict(list)
+    contexts[universe].append(dict.fromkeys(names, True))
+    if gold:
+        contexts[frozenset()].append(gold)
+    for r in keys:
+        if single[r]:
+            contexts[frozenset([r])].append(single[r])
+        if reverted[r]:
+            contexts[universe - {r}].append(reverted[r])
+    for row in extra:
+        _require(type(row) is dict and set(row) == {'enabled', 'markers'}, 'invalid combination')
+        enabled = frozenset(_ids(row['enabled'], len(keys)))
+        _require(enabled <= universe, 'unknown edit')
+        measurement = _observation(row['markers'], target)
+        if measurement:
+            contexts[enabled].append(measurement)
+
+    conflicts, witness, complete, spent, limited = _interactions(contexts, keys, names, max_comparisons)
+    history, repair, details = {}, {}, {}
+    for m in names:
+        sufficient = [r for r in keys if single[r].get(m) is True]
+        necessary = [r for r in keys if reverted[r].get(m) is False]
+        viable = sorted(set(sufficient) & set(necessary))
+        clears = [r for r in keys if fixed[r].get(m) is False]
+        missing = {kind: [r for r in keys if m not in rows[r]] for kind, rows in
+                   [('alone', single), ('undo', reverted), ('repairs', fixed)]}
+        if m in conflicts:
+            kind = 'conflicting_evidence'
+        elif m not in gold:
+            kind = 'missing_evidence'
+        elif gold[m]:
+            kind = 'preexisting'
+        elif missing['alone'] or missing['undo']:
+            kind = 'sparse_coverage'
+        elif len(viable) == 1:
+            kind = 'unique'
+        elif viable:
+            kind = 'multiple_viable'
+        elif len(sufficient) > 1:
+            kind = 'multiple_sufficient'
+        elif sufficient:
+            kind = 'sufficient_not_necessary'
+        else:
+            kind = 'joint_effect'
+
+        if repairs is None and m in conflicts:
+            repair_kind = 'conflicting_evidence'
+        elif len(missing['repairs']) == len(keys):
+            repair_kind = 'missing_evidence'
+        elif missing['repairs']:
+            repair_kind = 'sparse_coverage'
+        elif len(clears) == 1:
+            repair_kind = 'unique'
+        else:
+            repair_kind = 'multiple' if clears else 'none'
+
+        if m in conflicts:
+            interaction = 'inconsistent'
+        elif m in witness:
+            interaction = 'cancellation'
+        elif m in complete and not limited and kind == 'joint_effect':
+            interaction = 'pure_combination'
+        elif m in complete and not limited:
+            interaction = 'monotone'
+        else:
+            interaction = 'unresolved'
+        history[m] = viable[0] if kind == 'unique' else '?'
+        repair[m] = clears[0] if repair_kind == 'unique' else '?'
+        details[m] = dict(kind=kind, repairKind=repair_kind, sufficient=sufficient,
+                          necessary=necessary, viable=viable, clearedBy=clears,
+                          missing=missing, interaction=interaction,
+                          cancellation=None if m in conflicts else witness.get(m),
+                          fullCoverage=m in complete)
+
+    def introduced(rows):
+        return {r: sorted(m for m, failed in row.items() if failed and m not in target)
+                for r, row in rows.items() if row}
+
+    return dict(history=history, repair=repair, details=details,
+                groups=dict(history=_groups(history), repair=_groups(repair)),
+                counts=dict(Counter(row['kind'] for row in details.values())),
+                sideEffects=dict(undo=introduced(reverted), repairs=introduced(fixed)),
+                coverage=dict(contexts=len(contexts), comparisons=spent,
+                              truncated=limited, completeMarkers=len(complete)))
+
+
+if __name__ == "__main__":
+    import argparse
+    from pathlib import Path
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from store import encode, read
+
+    parser = argparse.ArgumentParser(description="Classify measured replay observations offline.")
+    parser.add_argument("case", type=Path, nargs="?")
+    parser.add_argument("--example", action="store_true")
+    args = parser.parse_args()
+    if bool(args.case) == args.example:
+        parser.error("supply one JSON case file or --example")
+    try:
+        if args.example:
+            output = dict(markers=["single","joint","either"],roots=["A","B"],baseline=[],
+                          alone={"A":["single","either"],"B":["either"]},
+                          undo={"A":["either"],"B":["single","either"]})
+        else:
+            output = analyze(**read(args.case))
+        print(encode(output).decode())
+    except (OSError, TypeError, ValueError, RecursionError, OverflowError) as error:
+        parser.error(str(error))
+RSI_FILE_15_f7841fbf05e54346
 }
 
 main "$@"
